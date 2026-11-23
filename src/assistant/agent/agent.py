@@ -1,9 +1,13 @@
 """Цикл агента. Требования FR-7, FR-8, FR-9 и FR-10."""
 
+import json
+import re
 from collections.abc import Callable
 
-from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import AgentResult
+from assistant.agent.tools import TOOL_SCHEMAS
+from assistant.infra.erp_client import ErpUnavailable
+from assistant.infra.llm import LLMClient, tool_message
+from assistant.infra.schemas import AgentResult, ToolStep
 
 
 def run_agent(
@@ -24,5 +28,103 @@ def run_agent(
     и `pending_action`. Перед выдачей ответа коды, цены и остатки сверяются с вопросом
     и результатами инструментов.
     """
-    # TODO: цикл, проверки аргументов, повторы, подтверждение, проверка итогового ответа
-    raise NotImplementedError("Реализуйте run_agent")
+    messages = [
+        {"role": "system", "content": "Ты ассистент сервисной службы. Используй инструменты и не придумывай данные."},
+        {"role": "user", "content": question},
+    ]
+    steps = []
+    sources = set()
+    results = []
+    executed = {}
+    calls = 0
+    refused = False
+    pending = None
+
+    def valid_answer(answer: str) -> bool:
+        evidence = question + " " + json.dumps(results, ensure_ascii=False)
+        codes = re.findall(r"\b(?:P-\d+[A-Z]?|AR-\d+|E-\d+|SO-\d+)\b", answer, re.I)
+        if any(code.upper() not in evidence.upper() for code in codes):
+            return False
+        prices = re.findall(r"\b(\d[\d\s]*)\s*(?:руб\.?|₽)", answer, re.I)
+        known_prices = [str(result["price_rub"]) for result in results if "price_rub" in result]
+        if any(re.sub(r"\s", "", price) not in known_prices for price in prices):
+            return False
+        stocks = re.findall(r"\b(\d+)\s*(?:шт\.?|штук|штуки)\b", answer, re.I)
+        known_stocks = [str(result["qty"]) for result in results if "qty" in result]
+        if any(stock not in known_stocks and stock not in question for stock in stocks):
+            return False
+        return True
+
+    while True:
+        response = llm.chat(messages, tools=TOOL_SCHEMAS)
+        messages.append(response.as_message())
+
+        if not response.tool_calls:
+            answer = response.content
+            if not valid_answer(answer):
+                messages.append({
+                    "role": "user",
+                    "content": "В ответе есть неподтвержденные коды, цены или остатки. Исправь ответ по фактам."})
+                corrected = llm.chat(messages, tools=TOOL_SCHEMAS)
+                answer = corrected.content
+                if not valid_answer(answer):
+                    return AgentResult("Недостаточно подтвержденных данных для ответа.", steps, sorted(sources), True)
+            return AgentResult(answer, steps, sorted(sources), refused, pending is not None, pending)
+
+        for call in response.tool_calls:
+            if calls >= max_steps:
+                messages.append({"role": "user", "content": "Лимит вызовов достигнут. Ответь по имеющимся данным."})
+                final = llm.chat(messages)
+                if final.tool_calls or not final.content.strip() or not valid_answer(final.content):
+                    return AgentResult("Недостаточно данных для полного ответа.", steps, sorted(sources), True)
+                return AgentResult(final.content, steps, sorted(sources), refused)
+
+            calls += 1
+            name = call.name
+            args = call.arguments
+            step = ToolStep(name, args)
+            key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+
+            if name not in tools:
+                step.error = "Неизвестный инструмент."
+            elif "_raw" in args:
+                step.error = "Некорректные аргументы."
+            elif key in executed:
+                step.result = executed[key]
+            else:
+                part = args.get("part_id")
+                evidence = question + " " + json.dumps(results, ensure_ascii=False)
+                if part and not re.search(rf"(?<![\w-]){re.escape(part)}(?!\w)", evidence, re.I):
+                    step.error = "Номер детали не подтвержден."
+                elif name == "create_service_order" and (type(args.get("qty")) is not int
+                    or args["qty"] <= 0 or not re.search(rf"(?<!\d){args['qty']}(?!\d)", question)):
+
+                    step.error = "Количество не указано пользователем."
+                elif name == "create_service_order" and not confirm:
+                    pending = {"tool": name, "args": args}
+                    step.result = {"status": "confirmation_required"}
+                else:
+                    for attempt in range(3):
+                        try:
+                            step.result = tools[name](**args)
+                            break
+                        except ErpUnavailable as exc:
+                            if attempt == 2:
+                                step.error = str(exc)
+                        except (TypeError, ValueError) as exc:
+                            step.error = str(exc)
+                            break
+                    if step.result is not None:
+                        executed[key] = step.result
+
+            if step.result is not None:
+                results.append(step.result)
+                sources.update(step.result.get("sources", []))
+                if step.result.get("refused"):
+                    refused = True
+                if "error" in step.result:
+                    step.error = str(step.result["error"])
+
+            steps.append(step)
+            observation = step.result if step.error is None else {"error": step.error}
+            messages.append(tool_message(call, observation))
