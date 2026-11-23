@@ -43,7 +43,11 @@ def run_agent(
     def valid_answer(answer: str) -> bool:
         evidence = question + " " + json.dumps(results, ensure_ascii=False)
         codes = re.findall(r"\b(?:P-\d+[A-Z]?|AR-\d+|E-\d+|SO-\d+)\b", answer, re.I)
-        if any(code.upper() not in evidence.upper() for code in codes):
+        known_codes = {
+            code.upper()
+            for code in re.findall(r"\b(?:P-\d+[A-Z]?|AR-\d+|E-\d+|SO-\d+)\b", evidence, re.I)
+        }
+        if any(code.upper() not in known_codes for code in codes):
             return False
         prices = re.findall(r"\b(\d[\d\s]*)\s*(?:руб\.?|₽)", answer, re.I)
         known_prices = [str(result["price_rub"]) for result in results if "price_rub" in result]
@@ -128,3 +132,5 @@ def run_agent(
             steps.append(step)
             observation = step.result if step.error is None else {"error": step.error}
             messages.append(tool_message(call, observation))
+            if pending is not None:
+                return AgentResult("Нужно подтверждение.", steps, sorted(sources), refused, True, pending)
