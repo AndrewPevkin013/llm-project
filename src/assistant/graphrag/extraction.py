@@ -20,14 +20,38 @@ EXTRACTION_PROMPT = """Извлеки из текста сущности и св
 Типы сущностей: ProductLine, Model, Component, Part, ErrorCode, Procedure, Supplier.
 Направления связей (слева subject, справа object):
 BELONGS_TO: Model -> ProductLine
-HAS_PART: Model -> Part
+HAS_PART: Model -> Part (только номер детали P-XXXX, НЕ название компонента)
 IS_A: Part -> Component
 INDICATES: ErrorCode -> Component
 FIXED_BY: ErrorCode -> Procedure
 REPLACED_BY: Part -> Part (старая деталь -> новая)
 SUPPLIED_BY: Part -> Supplier
 FAILED: Model -> Component (только зафиксированный отказ)
-Извлекай все явно указанные связи, в том числе соответствие ошибок регламентам.
+
+ВАЖНО:
+- Part — конкретная деталь с номером P-XXXX или P-XXXXB.
+- Component — название функционального узла, например «пусковое реле».
+- Если написано «В AR-210 установлено пусковое реле — деталь P-1042»,
+  извлеки две связи:
+  Model:AR-210 --HAS_PART--> Part:P-1042
+  Part:P-1042 --IS_A--> Component:пусковое реле
+- Если указан поставщик детали P-1042, извлеки:
+  Part:P-1042 --SUPPLIED_BY--> Supplier:название
+- Никогда не используй Component как объект HAS_PART.
+- Никогда не используй Component как субъект SUPPLIED_BY.
+- Извлекай все номера деталей и все явно подтвержденные отношения.
+- Если перед списком деталей указана модель оборудования, каждая деталь
+  из этого списка принадлежит указанной модели.
+- Для КАЖДОЙ строки списка обязательно извлекай HAS_PART: Model -> Part.
+- Например, текст:
+  «В AR-210 установлены следующие узлы:
+   - компрессор — деталь P-1010
+   - пусковое реле — деталь P-1042»
+  должен дать отношения:
+  AR-210 (Model) --HAS_PART--> P-1010 (Part)
+  AR-210 (Model) --HAS_PART--> P-1042 (Part)
+- Не пропускай HAS_PART, если одновременно извлекаешь IS_A и SUPPLIED_BY.
+- Создавай HAS_PART только при явно указанной принадлежности детали модели.
 Не придумывай коды, названия и связи. Названия узлов и поставщиков используй из словаря.
 Пример: «Регламент SP-104 применяется при ошибке E-17».
 Ответ:
@@ -117,11 +141,15 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
             continue
         relation = Relation(subject, item["type"], obj)
         if not relation.matches_schema():
-            result.dropped += 1
-            continue
+            expected_subject, expected_object = RELATION_SIGNATURES[item["type"]]
+            if subject.type == expected_object and obj.type == expected_subject:
+                relation = Relation(obj, item["type"], subject)
+            if not relation.matches_schema():
+                result.dropped += 1
+                continue
         entities[subject.node_id] = subject
         entities[obj.node_id] = obj
-        relations[(subject.node_id, relation.type, obj.node_id)] = relation
+        relations[(relation.subject.node_id, relation.type, relation.object.node_id)] = relation
 
     result.entities = list(entities.values())
     result.relations = list(relations.values())
