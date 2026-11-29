@@ -106,8 +106,24 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
             continue
 
         response = llm.chat([
-            {"role": "system", "content": "Ответь по сводке. Верни JSON: answer (текст), score (от 0 до 10)."},
-            {"role": "user", "content": f"Вопрос: {question}\nСводка:\n{community.summary}"},
+            {
+                "role": "system",
+                "content": (
+                    "Ты анализируешь одну сводку сообщества графа знаний. "
+                    "Ответь на вопрос только по сведениям из этой сводки. "
+                    "Верни JSON с полями answer (строка) и score (целое число от 0 до 10). "
+                    "score=0, если сводка не содержит сведений для ответа. "
+                    "score=1..4, если сведения косвенные или неполные. "
+                    "score=5..7, если есть конкретные факты для частичного ответа. "
+                    "score=8..10, если сводка содержит прямой и достаточно полный ответ. "
+                    "Не добавляй факты, которых нет в сводке. "
+                    "Если данных недостаточно, верни пустой answer и score=0."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Вопрос: {question}\nСводка сообщества:\n{community.summary}",
+            },
         ], json_schema=MAP_SCHEMA)
 
         try:
@@ -121,7 +137,7 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         except (ValueError, TypeError, KeyError):
             continue
 
-        partial.append(answer)
+        partial.append((score, answer))
         for node in community.nodes:
             for source in kb.graph.nodes[node].get("sources", []):
                 sources.add(source.split("#")[0])
@@ -129,8 +145,29 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     if not partial:
         return Answer("Недостаточно данных для ответа.", refused=True)
 
+    partial.sort(key=lambda item: item[0], reverse=True)
+    numbered = "\n".join(
+        f"{i}. [Релевантность: {score}/10] {answer}"
+        for i, (score, answer) in enumerate(partial, 1)
+    )
     response = llm.chat([
-        {"role": "system", "content": "Объедини ответы, используя только приведенные сведения."},
-        {"role": "user", "content": f"Вопрос: {question}\nЧастичные ответы:\n" + "\n".join(partial)},
+        {
+            "role": "system",
+            "content": (
+                "Ты формируешь итоговый ответ на основе частичных ответов из графа знаний. "
+                "Объедини подтвержденные сведения в один точный ответ на исходный вопрос. "
+                "Учитывай оценки релевантности, но не считай высокую оценку доказательством. "
+                "Не добавляй сведения, отсутствующие в частичных ответах. "
+                "Если ответы противоречат друг другу, не выбирай произвольный вариант. "
+                "Если вопрос состоит из нескольких частей, ответь на каждую, "
+                "для которой есть подтвержденные сведения. "
+                "Если подтвержденных сведений недостаточно, прямо сообщи об этом. "
+                "Отвечай кратко и по существу."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Исходный вопрос: {question}\nЧастичные ответы:\n{numbered}",
+        },
     ])
-    return Answer(response.content, sorted(sources), partial)
+    return Answer(response.content, sorted(sources), [answer for _, answer in partial])
