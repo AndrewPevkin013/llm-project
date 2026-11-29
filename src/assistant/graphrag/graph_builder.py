@@ -1,6 +1,7 @@
 """Сборка графа знаний из результатов извлечения. Требование FR-2."""
 
 import networkx as nx
+
 from assistant.infra.schemas import Entity, ExtractionResult
 
 
